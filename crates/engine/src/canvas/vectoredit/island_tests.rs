@@ -353,3 +353,47 @@ fn a_double_click_off_the_points_still_leaves_edit_mode() {
 fn parts_of_an_empty_network_are_none() {
     assert!(ops::parts(&VectorNetwork::default()).is_empty());
 }
+
+/// `vector.edit.selectIsland` with `selection` set first (`vector.edit.select` parameters).
+fn select_island_after(s: &mut Session, selection: serde_json::Value) -> crate::Result<serde_json::Value> {
+    ex(s, "vector.edit.select", selection);
+    s.execute("vector.edit.selectIsland", &json!({}))
+}
+
+#[test]
+fn select_island_selects_the_islands_of_the_selected_points_and_segments() {
+    let mut s = Session::new();
+    let id = two_islands(&mut s);
+    let n = net(&s, id);
+    let depth = s.undo_depth().0;
+    // A point of the left triangle: its island, and only that.
+    let r = select_island_after(&mut s, json!({"vertices": [vertex_at(&n, 100.0, 0.0)]})).unwrap();
+    assert_eq!(selected(&s), island(&n, &LEFT));
+    assert_eq!(r["count"], 3);
+    assert_eq!(net(&s, id), n, "the points stay where they were");
+    assert_eq!(s.undo_depth().0, depth, "selecting adds no undo step");
+    // A segment of the right one: its island; the selection is the islands, not added to it.
+    let right_seg = n.segments.iter().position(|g| g.a == vertex_at(&n, 200.0, 0.0) || g.b == vertex_at(&n, 200.0, 0.0)).unwrap();
+    select_island_after(&mut s, json!({"segments": [right_seg]})).unwrap();
+    assert_eq!(selected(&s), island(&n, &RIGHT));
+    assert!(ve(&s).segments.is_empty(), "points, as a double-click selects");
+    // A point of each: both.
+    select_island_after(&mut s, json!({"vertices": [vertex_at(&n, 0.0, 0.0), vertex_at(&n, 300.0, 100.0)]})).unwrap();
+    let mut both = island(&n, &LEFT);
+    both.extend(island(&n, &RIGHT));
+    both.sort_unstable();
+    assert_eq!(selected(&s), both);
+    assert!(s.ds().unwrap().vector_edit.is_some(), "edit mode goes on");
+}
+
+#[test]
+fn select_island_with_nothing_selected_or_outside_edit_mode_says_so() {
+    let mut s = Session::new();
+    let id = two_islands(&mut s);
+    let e = select_island_after(&mut s, json!({"vertices": []})).unwrap_err().to_string();
+    assert!(e.contains("select a point or segment"), "{e}");
+    assert!(selected(&s).is_empty(), "nothing selected");
+    ex(&mut s, "vector.edit.end", json!({}));
+    assert!(s.execute("vector.edit.selectIsland", &json!({})).is_err(), "only in edit mode");
+    let _ = id;
+}

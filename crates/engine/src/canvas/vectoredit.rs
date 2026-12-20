@@ -979,6 +979,13 @@ pub fn selected_points(net: &VectorNetwork, ve: &VectorEdit) -> Vec<usize> {
     points_of(net, &ve.vertices, &ve.segments)
 }
 
+/// Every point of the islands (the connected parts of `net`) that hold a point of `seeds`, sorted.
+fn island_points(net: &VectorNetwork, seeds: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = ops::parts(net).into_iter().filter(|island| island.iter().any(|v| seeds.contains(v))).flatten().collect();
+    out.sort_unstable();
+    out
+}
+
 /// Points `vertices` plus the ends of `segments`, sorted.
 pub(crate) fn points_of(net: &VectorNetwork, vertices: &[usize], segments: &[usize]) -> Vec<usize> {
     let mut v = vertices.to_vec();
@@ -1178,6 +1185,46 @@ pub fn specs() -> Vec<CommandSpec> {
             })?;
             Ok(json!({"count": counts.iter().sum::<usize>()}))
         }),
+        spec!(
+            "vector.edit.selectIsland",
+            "Select island",
+            "{} (in edit mode: every point of the islands the selected points, segments, handles and areas belong to, in every edited layer)",
+            false,
+            |s, _| {
+                let ve = editing(s)?;
+                let doc = s.doc()?;
+                let handle_ends = |net: &VectorNetwork| -> Vec<usize> {
+                    ve.handles.iter().filter_map(|(seg, start)| net.segments.get(*seg).map(|g| if *start { g.a } else { g.b })).collect()
+                };
+                let picks: Vec<Vec<usize>> = ve
+                    .parts()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, part)| {
+                        let Some(net) = network(doc, part.id) else { return Vec::new() };
+                        let mut seeds = points_of(net, &part.vertices, &part.segments);
+                        seeds.extend(&part.region_vertices);
+                        if i == 0 {
+                            seeds.extend(handle_ends(net));
+                        }
+                        island_points(net, &seeds)
+                    })
+                    .collect();
+                if picks.iter().all(Vec::is_empty) {
+                    return Err(bad("vector.edit.selectIsland", "select a point or segment of the island first"));
+                }
+                let count = picks.iter().map(Vec::len).sum::<usize>();
+                set_state(s, |ve| {
+                    ve.clear_selection();
+                    let mut picks = picks.into_iter();
+                    ve.vertices = picks.next().unwrap_or_default();
+                    for (o, p) in ve.others.iter_mut().zip(picks) {
+                        o.vertices = p;
+                    }
+                })?;
+                Ok(json!({"count": count}))
+            }
+        ),
         spec!(
             "vector.edit.moveVertices",
             "Move points",

@@ -118,6 +118,8 @@ mod rename_layers_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
+mod select_island_command_tests;
+#[cfg(test)]
 mod stamp_wheel_tests;
 #[cfg(test)]
 mod theme_startup_tests;
