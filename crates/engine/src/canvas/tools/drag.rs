@@ -908,6 +908,21 @@ impl Session {
         }
         shown?;
         let p = frame * pivot;
+        // Only the selected layers scaled, about `p` (see `Interaction::scaled_by`): not turned
+        // over, none placed by an auto layout or inside another of them (`only_shifted`), and
+        // none a component or in one, whose copies elsewhere follow the scale, as the variants a
+        // multi-edit mirrors it to do.
+        let ids: Vec<NodeId> = nodes.iter().map(|(id, ..)| *id).collect();
+        let scaled = {
+            let ds = self.ds()?;
+            let doc = &ds.doc;
+            let copied = |n: &figcraft_doc::Node| matches!(n.kind, NodeKind::Component { .. } | NodeKind::Instance { .. });
+            let in_copy = |id: &NodeId| std::iter::successors(doc.node(*id), |n| n.parent.and_then(|p| doc.node(p))).any(copied);
+            k > 0.0 && !ds.view.variant_multi_edit && only_shifted(doc, &ids) && !ids.iter().any(in_copy)
+        };
+        if let Some(it) = self.ds_mut()?.interaction.as_mut() {
+            it.scaled_by = scaled.then_some((k, (p.x, p.y)));
+        }
         self.tool.overlay.scale = Some(ScaleHint { factor: k, pivot: [p.x, p.y] });
         self.tool.overlay.guides = guides;
         Ok(())

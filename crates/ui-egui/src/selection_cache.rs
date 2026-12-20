@@ -52,6 +52,14 @@ pub(crate) fn moved(ds: &figcraft_engine::DocState) -> Option<(Arc<Document>, (f
     (it.selection == ds.selection).then(|| (it.doc.clone(), d))
 }
 
+/// While a gesture has only scaled the selection (`Interaction::scaled_by`): the document it
+/// started from, the factor and the page point it scaled about.
+pub(crate) fn scaled(ds: &figcraft_engine::DocState) -> Option<(Arc<Document>, f64, (f64, f64))> {
+    let it = ds.interaction.as_ref()?;
+    let (k, about) = it.scaled_by?;
+    (it.selection == ds.selection).then(|| (it.doc.clone(), k, about))
+}
+
 /// The document to work out from what a move doesn't change (which layers, their kinds and
 /// parents): the one a gesture that only moved the selection started from, kept for the whole
 /// gesture ([`moved`]), else `doc`.

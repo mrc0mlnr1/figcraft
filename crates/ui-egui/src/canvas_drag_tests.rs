@@ -363,3 +363,81 @@ fn a_layer_already_under_one_drawn_above_it_drags_without_a_sprite() {
     assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]));
     u.button(p + vec2(30.0, 10.0), false);
 }
+
+#[test]
+fn scaling_with_the_scale_tool_draws_the_sprite_with_the_outline() {
+    // The Scale tool scales everything by one factor about one point, so the sprite drawn at that
+    // factor is what the layers look like: the fill keeps up with the outline (#3795).
+    let (mut u, f, _) = frame_with_child(false);
+    u.app.run("tool.scale", json!({}));
+    settle(&mut u);
+    let corner = u.app.to_screen(400.0, 300.0);
+    u.frame(vec![Event::PointerMoved(corner)]);
+    u.button(corner, true);
+    drag_frames(&mut u, corner, 4);
+    let ds = u.app.session.ds().unwrap();
+    let (_, k, _) = crate::selection_cache::scaled(ds).expect("a plain scale");
+    assert!(k > 1.0, "dragged out, the frame grows: {k}");
+    assert!(u.app.canvas.sprite_rect(&u.app).is_some(), "the sprite exists");
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[f][..]), "the base render leaves the scaled layer out");
+    settle(&mut u);
+    // The sprite and the outline come from the same factor in the same frame, growing and shrinking.
+    for step in [5.0, 9.0, 3.0, -4.0, -9.0] {
+        u.frame(vec![Event::PointerMoved(corner + vec2(step * 7.0, step * 3.0))]);
+        let b = u.app.session.ds().unwrap().doc.world_bounds(f).unwrap();
+        let (tl, br) = (u.app.to_screen(b.x0, b.y0), u.app.to_screen(b.x1, b.y1));
+        let sprite = u.app.canvas.sprite_rect(&u.app).expect("the sprite stays while it scales");
+        // (The texture's size is whole pixels: its far corner can be a pixel out.)
+        assert!((sprite.min - tl).length() < 0.6 && (sprite.max - br).length() < 1.5, "sprite {sprite:?} outline {tl:?} {br:?}");
+        assert!(!u.app.worker.as_ref().is_some_and(|w| w.in_flight()), "no render for a scale");
+    }
+    let end = corner + vec2(-9.0 * 7.0, -9.0 * 3.0);
+    u.button(end, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]), "the whole document is rendered again");
+    settle(&mut u);
+    u.frame(vec![]);
+    assert!(u.app.canvas.sprite_rect(&u.app).is_none(), "the sprite goes once that render is shown");
+}
+
+/// The frame of [`frame_with_child`] being scaled from its corner with the Scale tool, a few
+/// pointer moves out.
+fn scaling(made_component: bool) -> (Ui, figcraft_doc::NodeId) {
+    let (mut u, f, _) = frame_with_child(false);
+    if made_component {
+        u.app.run("component.create", json!({"ids": [f]}));
+        settle(&mut u);
+    }
+    u.app.run("tool.scale", json!({}));
+    settle(&mut u);
+    let f = u.app.session.ds().unwrap().selection[0];
+    let corner = u.app.to_screen(400.0, 300.0);
+    u.frame(vec![Event::PointerMoved(corner)]);
+    u.button(corner, true);
+    drag_frames(&mut u, corner, 4);
+    (u, f)
+}
+
+#[test]
+fn escape_puts_a_scale_sprite_back_with_the_outline() {
+    let (mut u, f) = scaling(false);
+    assert!(u.app.canvas.sprite_rect(&u.app).is_some(), "a sprite while it scales");
+    key(&mut u, egui::Key::Escape);
+    // The canvas reads the gesture before the keys: the frame after, as for a move.
+    u.frame(vec![]);
+    let ds = u.app.session.ds().unwrap();
+    assert!(ds.interaction.is_none(), "Escape ended the scale");
+    let b = ds.doc.world_bounds(f).unwrap();
+    let (tl, br) = (u.app.to_screen(b.x0, b.y0), u.app.to_screen(b.x1, b.y1));
+    // Until the full render shows, the sprite stays, at the layers' place.
+    let sprite = u.app.canvas.sprite_rect(&u.app).expect("the sprite waits for the full render");
+    assert!((sprite.min - tl).length() < 0.6 && (sprite.max - br).length() < 1.5, "sprite {sprite:?} outline {tl:?} {br:?}");
+}
+
+#[test]
+fn scaling_a_component_keeps_the_old_way() {
+    // Its instances elsewhere follow the scale, and the base render shows them where they were.
+    let (u, _) = scaling(true);
+    assert!(crate::selection_cache::scaled(u.app.session.ds().unwrap()).is_none());
+    assert!(u.app.canvas.sprite_rect(&u.app).is_none(), "no sprite");
+}

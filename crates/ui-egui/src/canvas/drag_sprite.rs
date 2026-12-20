@@ -40,6 +40,12 @@ pub(super) struct Sprite {
     view: figcraft_render::View,
     /// The pointer-driven shift (page units) while it drags, then the final one.
     delta: (f64, f64),
+    /// A Scale tool gesture's factor and the page point it scales about (#3795): the layers are
+    /// shown scaled by it about that point, then shifted by `delta`. A move keeps 1 and 0, 0.
+    k: f64,
+    about: (f64, f64),
+    /// Made for a Scale tool gesture: it follows only that one.
+    scaled: bool,
     zoom: f64,
     ppp: f32,
     /// The document the gesture started from (held, so no other document can take its address).
@@ -107,10 +113,42 @@ impl Sprite {
     }
 
     fn rect(&self, app: &FigApp, ppp: f32) -> Rect {
-        let tl = app.to_screen(self.view.origin.0 + self.delta.0, self.view.origin.1 + self.delta.1);
+        let (x, y) = placed(self.view.origin, self.delta, self.k, self.about);
+        let tl = app.to_screen(x, y);
         let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(self.zoom);
-        super::presented_image_rect(tl, &self.view, zoom, ppp, false)
+        super::presented_image_rect(tl, &self.view, zoom * self.k, ppp, false)
     }
+}
+
+/// Page point `p` scaled by `k` about `about`, then shifted by `d`. A move (`k` 1 about 0, 0) only
+/// shifts it, exactly.
+fn placed(p: (f64, f64), d: (f64, f64), k: f64, about: (f64, f64)) -> (f64, f64) {
+    (about.0 + k * (p.0 - about.0) + d.0, about.1 + k * (p.1 - about.1) + d.1)
+}
+
+/// A scaled root's scale and shift (`k` about 0, 0, then the shift) from where it was in `base` to
+/// where it is in `doc`: `None` when it has no size to compare or is turned over.
+fn ended_scale(base: &Document, doc: &Document, root: NodeId) -> Option<(f64, (f64, f64))> {
+    let (b, n) = (base.node(root)?, doc.node(root)?);
+    let k = if b.width.abs() > 1e-9 {
+        n.width / b.width
+    } else if b.height.abs() > 1e-9 {
+        n.height / b.height
+    } else {
+        return None;
+    };
+    if !(k.is_finite() && k > 0.0) {
+        return None;
+    }
+    let (was, now) = (base.world_transform(root).translation(), doc.world_transform(root).translation());
+    Some((k, (now.x - k * was.x, now.y - k * was.y)))
+}
+
+/// [`placed`] for a page rectangle (`k` is positive: the corners stay in order).
+fn placed_rect(r: figcraft_geom::Rect, d: (f64, f64), k: f64, about: (f64, f64)) -> figcraft_geom::Rect {
+    let (x0, y0) = placed((r.x0, r.y0), d, k, about);
+    let (x1, y1) = placed((r.x1, r.y1), d, k, about);
+    figcraft_geom::Rect::new(x0, y0, x1, y1)
 }
 
 /// The shift a live sprite's texture shows its layers at, if it has one.
@@ -170,8 +208,12 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
         app.canvas.sprite = None;
         return None;
     };
-    let moved = crate::selection_cache::moved(ds);
-    if moved.is_none() {
+    // A move of the selection, or a Scale tool gesture on it: the document it started from, the
+    // shift, the factor and the point it scales about, and whether it scales.
+    let gesture = crate::selection_cache::moved(ds)
+        .map(|(base, d)| (base, d, 1.0, (0.0, 0.0), false))
+        .or_else(|| crate::selection_cache::scaled(ds).map(|(base, k, about)| (base, (0.0, 0.0), k, about, true)));
+    if gesture.is_none() {
         app.canvas.sprite_declined = None;
     }
     if app.canvas.sprite.as_ref().is_some_and(|s| s.of != (ds.uid, ds.page)) {
@@ -180,28 +222,35 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
     let zoom = ds.view.zoom;
     let view_ok = view_allows(ds);
     if let Some(s) = app.canvas.sprite.as_mut().filter(|s| !s.ending) {
-        let same = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base));
-        let covered = same.is_some_and(|(_, d)| covers(s.bounds, s.clip, &s.above, *d));
-        if let Some((base, d)) = same
+        let same = gesture.as_ref().filter(|(b, .., scaled)| Arc::ptr_eq(b, &s.base) && *scaled == s.scaled);
+        let covered = same.is_some_and(|(_, d, k, about, _)| covers(placed_rect(s.bounds, *d, *k, *about), s.clip, &s.above));
+        if let Some((base, d, k, about, _)) = same
             && zoom.to_bits() == s.zoom.to_bits()
             && ppp.to_bits() == s.ppp.to_bits()
             && view_ok
             && !covered
         {
-            s.delta = *d;
+            (s.delta, s.k, s.about) = (*d, *k, *about);
             s.follow();
             return Some((base.clone(), s.roots.clone()));
         }
         // The gesture ended or the plan stopped holding (then not again in this gesture): freeze
         // where the layers are now.
-        if let Some((b, _)) = same {
+        if let Some((b, ..)) = same {
             app.canvas.sprite_declined = Some(Arc::downgrade(b));
         }
         match s.roots.first().filter(|r| ds.doc.contains(**r)) {
             Some(r) => {
                 // Moved under a layer drawn above them: they wait at their last place clear of it,
                 // since the sprite would draw over it until the in-order render shows (#3051).
-                if !covered {
+                // Scaled, they show where the gesture left them (Escape, a refused release or an
+                // undo put them back), from the first's size and place against the start.
+                if !covered && s.scaled {
+                    match ended_scale(&s.base, &ds.doc, *r) {
+                        Some((k, d)) => (s.k, s.about, s.delta) = (k, (0.0, 0.0), d),
+                        None => s.k = 0.0,
+                    }
+                } else if !covered {
                     let t = ds.doc.world_transform(*r).translation();
                     s.delta = (t.x - s.root_at.0, t.y - s.root_at.1);
                 }
@@ -211,18 +260,31 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
             None => app.canvas.sprite = None,
         }
     }
+    // Scaled to nothing or turned over at its end: nothing it can show.
+    if app.canvas.sprite.as_ref().is_some_and(|s| s.ending && s.k <= 0.0) {
+        app.canvas.sprite = None;
+    }
     // Ending, it still asks for and shows a backdrop render of where it stopped until the canvas
     // render takes over: one still on its way would leave it showing an older place's backdrop.
     if let Some(s) = app.canvas.sprite.as_mut().filter(|s| s.ending) {
         s.follow();
     }
-    let (base, _) = moved?;
+    let (base, _, k, about, scaled) = gesture?;
     if app.canvas.sprite_declined.as_ref().is_some_and(|d| Weak::ptr_eq(d, &Arc::downgrade(&base))) || !view_ok {
         return None;
     }
     let canvas_px = f64::from(app.canvas.rect.width() * ppp) * f64::from(app.canvas.rect.height() * ppp);
-    match plan(ctx, &base, &ds.selection, (ds.uid, ds.page), zoom, ppp, max_side, canvas_px) {
-        Some(s) => {
+    match plan(ctx, &base, &ds.selection, (ds.uid, ds.page), zoom, ppp, max_side, canvas_px, scaled) {
+        Some(mut s) => {
+            // A scale shows at the gesture's factor from its first frame on, if that is clear of
+            // the layers drawn above (#3051).
+            if scaled {
+                if covers(placed_rect(s.bounds, (0.0, 0.0), k, about), s.clip, &s.above) {
+                    app.canvas.sprite_declined = Some(Arc::downgrade(&base));
+                    return None;
+                }
+                (s.k, s.about) = (k, about);
+            }
             let out = (base, s.roots.clone());
             app.canvas.sprite = Some(s);
             Some(out)
@@ -327,10 +389,9 @@ fn plain_in(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>, 
     true
 }
 
-/// Whether layers painting `bounds` (clipped to `clip`), shifted by `d`, would show over one of the
-/// `above` areas, which the page draws above them.
-fn covers(bounds: figcraft_geom::Rect, clip: Option<figcraft_geom::Rect>, above: &[figcraft_geom::Rect], d: (f64, f64)) -> bool {
-    let at = bounds + figcraft_geom::Vec2::new(d.0, d.1);
+/// Whether layers painting `at` now (clipped to `clip`) would show over one of the `above` areas,
+/// which the page draws above them.
+fn covers(at: figcraft_geom::Rect, clip: Option<figcraft_geom::Rect>, above: &[figcraft_geom::Rect]) -> bool {
     let at = clip.map_or(at, |c| c.intersect(at));
     above.iter().any(|a| {
         let i = a.intersect(at);
@@ -389,8 +450,16 @@ fn plan(
     ppp: f32,
     max_side: u32,
     canvas_px: f64,
+    scaled: bool,
 ) -> Option<Sprite> {
     if sel.is_empty() || !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    // What a background blur or glass shows depends on what lies under it, which a scale changes
+    // in a way a sprite drawn bigger or smaller can't show: such a scale keeps the old way.
+    let reads_under =
+        || sel.iter().flat_map(|i| base.subtree(*i)).any(|i| base.node(i).is_some_and(|n| n.visible && figcraft_render::backdrop::has_effects(n)));
+    if scaled && reads_under() {
         return None;
     }
     // The sprite is an export-style render: on a dark interface a section in it (or under a
@@ -432,7 +501,7 @@ fn plan(
     }
     let bounds = roots.iter().filter_map(|i| base.world_render_bounds(*i)).reduce(|a, b| a.union(b))?;
     let above = above(base, &roots, sel);
-    if covers(bounds, clip, &above, (0.0, 0.0)) {
+    if covers(bounds, clip, &above) {
         return None;
     }
     let scale = zoom * f64::from(ppp);
@@ -455,15 +524,16 @@ fn plan(
     let view = figcraft_render::View { origin: (bounds.x0, bounds.y0), scale, width: pix.width(), height: pix.height() };
     let tex = ctx.load_texture("figcraft-drag-sprite", crate::render_worker::screen_image(&pix, base.color_profile), egui::TextureOptions::LINEAR);
     let t = base.world_transform(roots[0]).translation();
-    let reads_under =
-        roots.iter().flat_map(|i| base.subtree(*i)).any(|i| base.node(i).is_some_and(|n| n.visible && figcraft_render::backdrop::has_effects(n)));
-    let live = if reads_under { live(ctx, base, &roots, page_layers, bounds, scale) } else { None };
+    let live = if reads_under() { live(ctx, base, &roots, page_layers, bounds, scale) } else { None };
     Some(Sprite {
         tex,
         root_at: (t.x, t.y),
         roots,
         view,
         delta: (0.0, 0.0),
+        k: 1.0,
+        about: (0.0, 0.0),
+        scaled,
         zoom,
         ppp,
         base: base.clone(),
@@ -614,8 +684,8 @@ mod plain_tests {
         let b = id(&s.execute("shape.rectangle", &json!({"x": 310, "y": 10, "width": 40, "height": 40, "parent": f2})).unwrap());
         let base = std::sync::Arc::new(s.doc().unwrap().clone());
         let of = (0, base.page_of(a).unwrap());
-        assert!(super::plan(&ctx, &base, &[a], of, 1.0, 1.0, 4096, 1e9).is_some(), "one clipping frame: a sprite");
-        assert!(super::plan(&ctx, &base, &[a, b], of, 1.0, 1.0, 4096, 1e9).is_none(), "two: no shared clip");
+        assert!(super::plan(&ctx, &base, &[a], of, 1.0, 1.0, 4096, 1e9, false).is_some(), "one clipping frame: a sprite");
+        assert!(super::plan(&ctx, &base, &[a, b], of, 1.0, 1.0, 4096, 1e9, false).is_none(), "two: no shared clip");
     }
 
     #[test]
@@ -625,9 +695,9 @@ mod plain_tests {
         let sec = id(&s.execute("node.create", &json!({"type": "section", "x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
         let base = std::sync::Arc::new(s.doc().unwrap().clone());
         let of = (0, base.page_of(sec).unwrap());
-        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
+        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9, false).is_some(), "light: a sprite");
         crate::theme::apply(&ctx, crate::theme::Tokens::dark());
-        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the canvas draws its dark tones");
+        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9, false).is_none(), "dark: the canvas draws its dark tones");
     }
 
     #[test]
@@ -681,10 +751,10 @@ mod plain_tests {
         let base = std::sync::Arc::new(s.doc().unwrap().clone());
         assert!(!base.node(r).unwrap().effects.is_empty(), "the glass took");
         let of = (0, base.page_of(r).unwrap());
-        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
+        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9, false).is_some(), "light: a sprite");
         crate::theme::apply(&ctx, crate::theme::Tokens::dark());
-        assert!(super::plan(&ctx, &plain_base, &[r], of, 1.0, 1.0, 4096, 1e9).is_some(), "dark, no backdrop effect: a sprite");
-        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the glass shows the section");
+        assert!(super::plan(&ctx, &plain_base, &[r], of, 1.0, 1.0, 4096, 1e9, false).is_some(), "dark, no backdrop effect: a sprite");
+        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9, false).is_none(), "dark: the glass shows the section");
     }
 
     #[test]
@@ -716,8 +786,8 @@ mod plain_tests {
         let base = std::sync::Arc::new(s.doc().unwrap().clone());
         assert!(base.node(m).is_some_and(|n| n.is_mask), "the mask set in place");
         let of = (0, base.page_of(m).unwrap());
-        assert!(super::plan(&ctx, &base, &below, of, 1.0, 1.0, 4096, 1e9).is_some(), "below the mask: a sprite");
+        assert!(super::plan(&ctx, &base, &below, of, 1.0, 1.0, 4096, 1e9, false).is_some(), "below the mask: a sprite");
         let with_over: Vec<_> = below.iter().copied().chain([over]).collect();
-        assert!(super::plan(&ctx, &base, &with_over, of, 1.0, 1.0, 4096, 1e9).is_none(), "one above the mask: the old way");
+        assert!(super::plan(&ctx, &base, &with_over, of, 1.0, 1.0, 4096, 1e9, false).is_none(), "one above the mask: the old way");
     }
 }

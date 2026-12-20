@@ -177,6 +177,10 @@ pub struct Interaction {
     /// their outlines, box and everything else that doesn't depend on where they are can follow
     /// by shifting what was worked out from `doc` (#1571). `None` for any other change.
     pub moved_by: Option<(f64, f64)>,
+    /// The gesture so far only scaled the selected layers, everything in them by one factor (> 0)
+    /// about one page point, from `doc` (the Scale tool): what they paint can follow by scaling
+    /// what was drawn of `doc` about that point (#3795). `None` for any other change.
+    pub scaled_by: Option<(f64, (f64, f64))>,
     /// Another command that edits while the gesture is open is made on `doc`, as an undo step of
     /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
     /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
