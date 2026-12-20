@@ -1289,6 +1289,14 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
         n.set_role(Role::Slider);
         n.set_min_numeric_value(min);
         n.set_max_numeric_value(max);
+        // What a screen reader can ask of it (`widgets::slider` takes the requests).
+        n.add_action(accesskit::Action::SetValue);
+        if value.is_none_or(|v| v < max) {
+            n.add_action(accesskit::Action::Increment);
+        }
+        if value.is_some_and(|v| v > min) {
+            n.add_action(accesskit::Action::Decrement);
+        }
         if let Some(v) = value {
             n.set_numeric_value(v);
             n.set_value(crate::widgets::fmt_num_local(v));

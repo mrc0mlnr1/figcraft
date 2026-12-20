@@ -1150,9 +1150,12 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
             let rtl = widgets::rtl(ui);
             let at = if rtl { lr.right_center() } else { lr.left_center() };
             ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
-            let mut v = val;
-            let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false));
-            if r.changed() {
+            // The shared slider: a double-click puts the adjustment back to none (#3800), a tick
+            // marks it, and it is named for screen readers and moved by the keys.
+            let width = ui.spacing().slider_width;
+            let id = ui.scope_id().with(("image-adjustment", label));
+            if let Some((next, done)) = widgets::slider(ui, id, -1.0..=1.0, Some(0.0), Some(f64::from(val)), width, tr(label)) {
+                let v = next.unwrap_or(0.0) as f32;
                 let f = &mut img.filters;
                 match label {
                     "Exposure" => f.exposure = v,
@@ -1164,10 +1167,10 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                     _ => f.shadows = v,
                 }
                 paint.kind = PaintKind::Image(img.clone());
-                write(app, target, paint, !r.drag_stopped());
-            }
-            if r.drag_stopped() {
-                finish(app);
+                write(app, target, paint, !done);
+                if done {
+                    finish(app);
+                }
             }
         });
     }

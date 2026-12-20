@@ -494,3 +494,91 @@ fn a_selection_colors_rows_image_tab_fills_its_placeholder_and_replaces_the_imag
     u.app.session.execute("selection.setPaint", &json!({"targets": targets, "paint": fills[0]})).unwrap();
     image_well_replaces("selection-colors", &mut u, target, read);
 }
+
+/// The image adjustment slider named `label`: its accessibility node and bounds.
+fn adjustment_slider_node(u: &mut Ui, label: &str) -> (egui::accesskit::NodeId, egui::Rect) {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("accessibility tree").nodes;
+    let (id, n) = nodes
+        .into_iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Slider && n.label() == Some(label))
+        .unwrap_or_else(|| panic!("no slider named {label}"));
+    let b = n.bounds().expect("a slider has bounds");
+    (id, egui::Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32)))
+}
+
+/// The bounds of the image adjustment slider named `label`.
+fn adjustment_slider(u: &mut Ui, label: &str) -> egui::Rect {
+    adjustment_slider_node(u, label).1
+}
+
+/// A screen reader's request `action` (with `data`) on accessibility node `target`.
+fn screen_reader(u: &mut Ui, target: egui::accesskit::NodeId, action: egui::accesskit::Action, data: Option<egui::accesskit::ActionData>) {
+    use egui::accesskit::{ActionRequest, TreeId};
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: target, data })]);
+    u.frame(vec![]);
+}
+
+/// Press and let go at `at` `clicks` times, as one click or a double-click.
+fn click_at(u: &mut Ui, at: Pos2, clicks: usize) {
+    use egui::{Modifiers, PointerButton};
+    let later = u.ctx.input(|i| i.time) + 1.0;
+    u.advance_clock(later);
+    u.frame(vec![Event::PointerMoved(at)]);
+    for _ in 0..clicks {
+        for pressed in [true, false] {
+            u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+    }
+    u.frame(vec![]);
+}
+
+#[test]
+fn double_clicking_an_adjustment_slider_resets_only_that_adjustment() {
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.6, "tint": 0.5}})).unwrap();
+    u.ctx.enable_accesskit();
+    open_picker(&mut u, id, 1);
+    let slider = adjustment_slider(&mut u, "Exposure");
+    let before = top_image(&u, id, 1).filters;
+    // A click a quarter of the way along sets that value, as one finished edit.
+    click_at(&mut u, Pos2::new(slider.left() + slider.width() * 0.25, slider.center().y), 1);
+    let clicked = top_image(&u, id, 1).filters.exposure;
+    assert!(clicked < 0.0, "the click set a value left of the middle: {clicked}");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the click's edit is finished");
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters.exposure, before.exposure, "one undo takes the click back");
+    // A double-click puts the adjustment back to none, and leaves the others.
+    click_at(&mut u, Pos2::new(slider.left() + slider.width() * 0.8, slider.center().y), 2);
+    let filters = top_image(&u, id, 1).filters;
+    assert_eq!(filters.exposure, 0.0, "the double-clicked adjustment is back to none");
+    assert_eq!(filters.tint, before.tint, "the others are kept");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the reset is a finished edit");
+    // Its first click moved the knob as any click does: undo takes back the reset, then that move.
+    u.app.session.undo().unwrap();
+    let first = top_image(&u, id, 1).filters.exposure;
+    assert!(first > 0.0, "the first click's value: {first}");
+    u.app.session.undo().unwrap();
+    assert_eq!(top_image(&u, id, 1).filters.exposure, before.exposure, "and then the value before");
+}
+
+#[test]
+fn a_screen_reader_sets_and_steps_an_adjustment() {
+    use egui::accesskit::{Action, ActionData};
+    let (mut u, id) = layer(true);
+    u.app.session.execute("image.adjust", &json!({"ids": [id], "filters": {"exposure": 0.6}})).unwrap();
+    u.ctx.enable_accesskit();
+    open_picker(&mut u, id, 1);
+    let (node, _) = adjustment_slider_node(&mut u, "Exposure");
+    // Set to 0, its "none", as a finished edit.
+    screen_reader(&mut u, node, Action::SetValue, Some(ActionData::NumericValue(0.0)));
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 0.0);
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the edit is finished");
+    // A step up is an arrow key's: a twentieth of the range.
+    screen_reader(&mut u, node, Action::Increment, None);
+    assert!((top_image(&u, id, 1).filters.exposure - 0.1).abs() < 1e-6, "{}", top_image(&u, id, 1).filters.exposure);
+    screen_reader(&mut u, node, Action::Decrement, None);
+    assert!(top_image(&u, id, 1).filters.exposure.abs() < 1e-6);
+    // A value past the end stops there.
+    screen_reader(&mut u, node, Action::SetValue, Some(ActionData::NumericValue(5.0)));
+    assert_eq!(top_image(&u, id, 1).filters.exposure, 1.0);
+}

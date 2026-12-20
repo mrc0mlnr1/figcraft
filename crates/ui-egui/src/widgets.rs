@@ -1931,6 +1931,9 @@ pub fn slider(
     if let Some(v) = slider_keys(ui, &resp, value, min, max) {
         return Some((Some(v), true));
     }
+    if let Some(v) = slider_requests(ui, id, value, min, max) {
+        return Some((Some(v), true));
+    }
     if (resp.dragged() || resp.clicked() || resp.drag_started())
         && let Some(pos) = resp.interact_pointer_pos()
     {
@@ -1941,6 +1944,28 @@ pub fn slider(
         return value.map(|v| (Some(v), true));
     }
     None
+}
+
+/// What a screen reader asks of a [`slider`]: a value to take (Set value), or steps up or down
+/// (Increment, Decrement) of an arrow key's size. A mixed value steps from the start.
+fn slider_requests(ui: &Ui, id: Id, value: Option<f64>, min: f64, max: f64) -> Option<f64> {
+    use egui::accesskit::{Action, ActionData};
+    ui.input(|i| {
+        let set = i
+            .accesskit_action_requests(id, Action::SetValue)
+            .filter_map(|r| match r.data {
+                Some(ActionData::NumericValue(v)) => Some(v),
+                _ => None,
+            })
+            .last();
+        let steps = i.num_accesskit_action_requests(id, Action::Increment) as f64 - i.num_accesskit_action_requests(id, Action::Decrement) as f64;
+        let to = match set {
+            Some(v) => v,
+            None if steps != 0.0 => value.unwrap_or(min) + steps * (max - min) / 20.0,
+            None => return None,
+        };
+        to.is_finite().then(|| to.clamp(min, max))
+    })
 }
 
 /// What the keys do to a [`slider`] that has the keyboard: the left and down arrows take a
