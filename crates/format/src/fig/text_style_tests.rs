@@ -396,3 +396,76 @@ fn the_private_percent_is_read_for_fig_imports_only() {
     let (public, _) = crate::rest::import(&value, &|_| None).unwrap();
     assert_eq!(spacing(&public), LetterSpacing::Pixels(1.0));
 }
+
+/// `55万件超`, its layer linked to "見出し_32" (32 px): "55" set in "見出し_64" (64 px, orange),
+/// "万" orange in the layer's style, "件超" as `last` sets it (#3825).
+fn headline(last: Fields) -> Vec<Kv<'static>> {
+    let style = |id: u64, name: &str, size: f32| {
+        node(id, "TEXT", name, Some(2), vec![("styleType", Kv::Enum("TEXT")), ("fontName", font("Inter")), ("fontSize", Kv::Float(size))])
+    };
+    let orange = || {
+        let color = object(vec![("r", Kv::Float(0.89)), ("g", Kv::Float(0.44)), ("b", Kv::Float(0.05)), ("a", Kv::Float(1.0))]);
+        Kv::Array(vec![object(vec![("type", Kv::Enum("SOLID")), ("color", color), ("opacity", Kv::Float(1.0)), ("visible", Kv::Bool(true))])])
+    };
+    let row = |id: u64, mut fields: Fields| {
+        let mut all = vec![("styleID", Kv::Uint(id))];
+        all.append(&mut fields);
+        object(all)
+    };
+    let rows = vec![
+        row(1, vec![("styleIdForText", link(10)), ("fontSize", Kv::Float(64.0)), ("fillPaints", orange())]),
+        row(2, vec![("fillPaints", orange())]),
+        row(3, last),
+    ];
+    let text_data = object(vec![
+        ("characters", Kv::Str("55万件超".into())),
+        ("characterStyleIDs", Kv::Array([1, 1, 2, 3, 3].map(Kv::Uint).to_vec())),
+        ("styleOverrideTable", Kv::Array(rows)),
+    ]);
+    let layer = vec![("fontName", font("Inter")), ("fontSize", Kv::Float(32.0)), ("styleIdForText", link(12)), ("textData", text_data)];
+    vec![style(10, "見出し_64", 64.0), style(12, "見出し_32", 32.0), node(11, "TEXT", "Label", Some(2), layer)]
+}
+
+/// Each char of "Label": (its size, the name of the text style it links), after the load step that
+/// links the chars of a layer linked as a whole.
+/// Each run of a text: its chars, size and the name of the style they link.
+type Spans = Vec<(usize, usize, f64, Option<String>)>;
+
+fn char_styles(mut doc: Document) -> (Spans, Option<String>) {
+    doc.link_layer_text_styles();
+    let label = doc.nodes().find(|n| n.name == "Label").unwrap();
+    let name = |id: Option<&str>| id.map(|i| doc.style(i).unwrap().name.clone());
+    let text = label.kind.text().unwrap();
+    let spans = text.spans().into_iter().map(|(a, b, s)| (a, b, s.font_size, name(s.style_id.as_deref()))).collect();
+    (spans, name(label.styles.text.as_deref()))
+}
+
+#[test]
+fn chars_set_in_another_text_style_keep_its_link() {
+    // "件超" detached from any style at 20 px: each range links its own style, or none.
+    let no_style = object(vec![("guid", object(vec![("sessionID", Kv::Uint(NO_STYLE)), ("localID", Kv::Uint(NO_STYLE))]))]);
+    let (spans, layer) = char_styles(import(&rest(headline(vec![("styleIdForText", no_style), ("fontSize", Kv::Float(20.0))]))));
+    let s = |n: &str| Some(n.to_string());
+    assert_eq!(spans, vec![(0, 2, 64.0, s("見出し_64")), (2, 3, 32.0, s("見出し_32")), (3, 5, 20.0, None)]);
+    assert_eq!(layer, None, "its chars don't share one style");
+    // "件超" keeps the layer's style: the layer still links none, "55" its own.
+    let (spans, _) = char_styles(import(&rest(headline(vec![]))));
+    assert_eq!(spans.first(), Some(&(0, 2, 64.0, s("見出し_64"))));
+    assert_eq!(spans.last().map(|(a, b, size, st)| (*a, *b, *size, st.clone())), Some((3, 5, 32.0, s("見出し_32"))));
+}
+
+#[test]
+fn a_text_whose_rows_link_no_style_still_links_every_char_to_the_layers() {
+    // No row names a style (files with no per-range links): every char links the layer's, what a
+    // range sets unlike it kept as a local change, as before.
+    let mut nodes = headline(vec![]);
+    let Kv::Object(fields) = &mut nodes[2] else { panic!() };
+    let Some((_, Kv::Object(td))) = fields.iter_mut().find(|(k, _)| *k == "textData") else { panic!() };
+    let Some((_, Kv::Array(rows))) = td.iter_mut().find(|(k, _)| *k == "styleOverrideTable") else { panic!() };
+    let Kv::Object(first) = &mut rows[0] else { panic!() };
+    first.retain(|(k, _)| *k != "styleIdForText");
+    let (spans, layer) = char_styles(import(&rest(nodes)));
+    assert!(spans.iter().all(|(.., st)| st.as_deref() == Some("見出し_32")), "{spans:?}");
+    assert_eq!(spans.first().map(|s| s.2), Some(64.0), "the larger size stays a local change");
+    assert_eq!(layer.as_deref(), Some("見出し_32"));
+}

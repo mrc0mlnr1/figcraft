@@ -26,6 +26,11 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
     let base = type_style(cx, style_json, &TextStyle::default());
     let mut td = TextData { characters, style: base, ..TextData::default() };
     paragraph(style_json, &mut td);
+    // A `.fig` text whose override rows name the text styles their chars link (#3825): its chars
+    // start from the layer's style, and each run links its own (see `runs`).
+    if links_run_styles(v) {
+        td.style.style_id = v.get("styles").and_then(|s| s.get("text")).and_then(Value::as_str).map(|s| super::props::clip_str(s).to_string());
+    }
     td.runs = runs(cx, v, &td);
     // Skip ink only shows on an underline. A file can carry it on any text, so elsewhere it stays out
     // of the look (runs have inherited the base value by now).
@@ -247,6 +252,11 @@ fn style_name(weight: u16, italic: bool) -> String {
     }
 }
 
+/// Whether a text's override rows name the text styles their chars link (from a `.fig` file).
+fn links_run_styles(v: &Value) -> bool {
+    v.get("styleOverrideTable").and_then(Value::as_object).is_some_and(|t| t.values().any(|row| row.get(super::FIG_RUN_TEXT_STYLE).is_some()))
+}
+
 /// Styled runs from the per-character override ids (trailing characters without an id use the
 /// base style). The ids count UTF-16 code units, like the JavaScript strings the file comes from:
 /// a character outside the Basic Multilingual Plane takes two.
@@ -280,7 +290,12 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
                 Some(s) => Some(s.clone()),
                 None => match table.get(&id.to_string()) {
                     Some(o) => {
-                        let s = type_style(cx, o, &td.style);
+                        let mut s = type_style(cx, o, &td.style);
+                        // The text style the run's chars link (null: none), where the `.fig` mapping
+                        // named one; else the layer's, as its other values.
+                        if let Some(link) = o.get(super::FIG_RUN_TEXT_STYLE) {
+                            s.style_id = link.as_str().map(|id| super::props::clip_str(id).to_string());
+                        }
                         styles.insert(id, s.clone());
                         Some(s)
                     }

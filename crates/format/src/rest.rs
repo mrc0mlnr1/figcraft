@@ -78,6 +78,9 @@ pub(crate) use craft_fig::rest::{FIG_CAPPED_MAINS_FIELD, FIG_LIBRARY_CONTEXTS_FI
 /// The `.fig` mapping's handoff naming the shared paint style a vector region's fills come from
 /// (an id of `styleDefinitions`), next to the region's `_figRegionFills`.
 pub(crate) const FIG_REGION_FILL_STYLE: &str = "_figRegionFillStyle";
+/// The `.fig` mapping's handoff naming the shared text style a text's override row links (an id
+/// of `styleDefinitions`; null: the row's chars link none), on the mapped `styleOverrideTable` row.
+pub(crate) const FIG_RUN_TEXT_STYLE: &str = "_figRunTextStyle";
 /// Longest SVG path string read from one geometry entry.
 const MAX_PATH_BYTES: usize = 4 << 20;
 /// Most path elements in one vector.
@@ -815,6 +818,13 @@ impl<'a> Ctx<'a> {
             }
         }
         self.link_styles(n, j);
+        // A `.fig` text whose runs link text styles of their own (#3825): the layer links the style
+        // every char shares, none when they differ.
+        if let NodeKind::Text(t) = &n.kind
+            && t.runs.iter().any(|r| r.style.style_id != t.style.style_id)
+        {
+            n.styles.text = t.text_style_link().flatten().map(str::to_string);
+        }
         proto::scrolling(n, j);
         if !list(j, "interactions").is_empty() || j.get("transitionNodeID").is_some_and(Value::is_string) {
             self.protos.push((n.id, j));

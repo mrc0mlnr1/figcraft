@@ -100,6 +100,7 @@ pub(super) fn to_rest_with(
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
     region_fill_styles(msg, &mut mapped.json);
+    run_text_styles(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
     let networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
@@ -203,6 +204,65 @@ fn region_fill_styles(msg: &Kv, json: &mut Value) {
             let same = region.get("loops").and_then(|l| serde_json::from_value::<Vec<Vec<usize>>>(l.clone()).ok()).as_ref() == Some(loops);
             if let (true, Some(style), Some(object)) = (same, style, region.as_object_mut()) {
                 object.insert(crate::rest::FIG_REGION_FILL_STYLE.into(), Value::from(style.as_str()));
+            }
+        }
+    });
+}
+
+/// The shared text style each override row of a text links, on the mapped row as
+/// [`crate::rest::FIG_RUN_TEXT_STYLE`] (#3825): the shared mapper keeps a row's values but not its
+/// link, so every char of a text whose layer links a style was linked to that style, the ranges
+/// set in another style too. A row links a style by `styleIdForText`, by its guid or its library
+/// key; the "no style" guid detaches its chars (null). A row without the field keeps the layer's.
+/// Only text styles the mapped file defines (`styleDefinitions`) are named.
+fn run_text_styles(msg: &Kv, json: &mut Value) {
+    const NO_STYLE: &str = "4294967295:4294967295";
+    let defined: std::collections::HashSet<String> = json
+        .get("styleDefinitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d.get("styleType").and_then(Value::as_str) == Some("TEXT"))
+        .filter_map(|d| Some(d.get("id")?.as_str()?.to_string()))
+        .collect();
+    if defined.is_empty() {
+        return;
+    }
+    let records = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
+    let by_key: std::collections::HashMap<&str, String> = records
+        .iter()
+        .filter(|n| n.get("styleType").and_then(Kv::str) == Some("TEXT"))
+        .filter_map(|n| Some((n.get("key").and_then(Kv::str).filter(|k| !k.is_empty())?, origin(n.get("guid")?)?)))
+        .collect();
+    let linked = |row: &Kv| -> Option<Value> {
+        let link = row.get("styleIdForText")?;
+        let id = match link.get("guid") {
+            Some(g) => origin(g)?,
+            None => by_key.get(link.get("assetRef")?.get("key").and_then(Kv::str)?)?.clone(),
+        };
+        if id == NO_STYLE {
+            return Some(Value::Null);
+        }
+        defined.contains(&id).then(|| Value::from(id))
+    };
+    // Per text record: its rows' style ids and the link each names.
+    let mut by_origin: std::collections::HashMap<String, Vec<(u64, Value)>> = std::collections::HashMap::new();
+    for n in records {
+        let rows = n.get("textData").and_then(|t| t.get("styleOverrideTable")).map(Kv::list).unwrap_or_default();
+        let links: Vec<(u64, Value)> = rows.iter().filter_map(|row| Some((row.get("styleID").and_then(Kv::f64)? as u64, linked(row)?))).collect();
+        if let (false, Some(id)) = (links.is_empty(), n.get("guid").and_then(origin)) {
+            by_origin.insert(id, links);
+        }
+    }
+    if by_origin.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        let Some(links) = layer_origin(layer).and_then(|o| by_origin.get(o)) else { return };
+        let Some(table) = layer.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
+        for (style_id, link) in links {
+            if let Some(row) = table.get_mut(&style_id.to_string()).and_then(Value::as_object_mut) {
+                row.insert(crate::rest::FIG_RUN_TEXT_STYLE.into(), link.clone());
             }
         }
     });
